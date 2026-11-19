@@ -337,7 +337,7 @@ const OPT = {
   statoDip: ['ATTIVO','CESSATO','NON ATTIVO'],
   mansioni: ['Addetto controllo accessi','Addetto manutenzione aree verdi','Addetto pulizie','Addetto pulizie esterne','Addetto Ristorazione','Autista pat. B','Cameriera ai piani','Cameriera ai piani / Addetto ristorazione','Custode','Facchino','Facchino / Muletto',"Facchino d'albergo","Facchino d'albergo / Addetto ristorazione",'Fattorino','Governante','Impiegato amministrativo','Magazziniere','Magazziniere / Muletto','Manutentore'],
   tipoPermesso: ['Asilo','Attesa occupazione','Carta di soggiorno','Lavoro autonomo','Lavoro subordinato','Motivi Familiari','Motivi di studio','Protezione Internazionale','Protezione Speciale','Protezione Sussidiaria','Protezione Temporanea','Soggiornante Lungo Periodo'],
-  tipologiaCorso: ['Corso Base','Haccp','Preposto','Carrelli Elevatori / Muletti','Lavori in quota','Piattaforme aeree','Primo Soccorso','Antincendio','RLS','Corso datore di lavoro'],
+  tipologiaCorso: ['Corso Base','Haccp','Preposto','Carrelli Elevatori / Muletti','Lavori in quota','Piattaforme aeree','Primo Soccorso','Antincendio','RLS','Corso datore di lavoro','Corso motosega'],
   statoCoro: ['Completato','Da completare'],
   statoAttestato: ['Ricevuto','Non ricevuto'],
   idoneo: ['Idoneo','Idoneo con prescrizioni','In attesa visita','In attesa idoneità'],
@@ -659,7 +659,7 @@ const Allegati = {
           ➕ ${single ? 'Carica PDF (sostituisce)' : 'Aggiungi PDF'}
           <input type="file" accept=".pdf" style="display:none" id="file-input-${slot}" onchange="Allegati.upload('${table}','${recordId}','${slot}',${single},this)"/>
         </label>
-        ${base ? '<button class="btn btn-ghost" style="margin-left:8px" onclick="Allegati.openOrphanPicker()" title="Cerca tra i PDF presenti sul NAS ma non collegati a nessun record">🔗 Assegna PDF orfano</button>' : ''}
+        <button class="btn btn-ghost" style="margin-left:8px" onclick="Allegati.openOrphanPicker()" title="Cerca tra i PDF non collegati a nessun record e assegnane uno a questo">🔗 Assegna PDF orfano</button>
       </div>
       <div id="allegati-list-${slot}">${list}</div>`;
 
@@ -671,34 +671,87 @@ const Allegati = {
   // ── Assegna PDF orfano ──────────────────────────────────────────────────────
   // Mostra i PDF presenti sul NAS che non appartengono a nessun record e permette di
   // assegnarne uno al record e allo slot attualmente aperti, senza cercare il dipendente.
+  // Raccoglie i PDF orfani: sul NAS (list-all) oppure, in modalità locale, nel localStorage del browser.
+  async _collectOrphans(currentRecordId){
+    const known=new Set([String(currentRecordId)]);
+    ['dipendenti','contratti','formazione','sorveglianza'].forEach(t=>Store.getRows(t).forEach(r=>{ if(r._id) known.add(String(r._id)); }));
+    const base=this.base();
+    if(base){
+      const r=await fetch(`${base}/files/list-all`,{cache:'no-store'});
+      if(!r.ok) throw new Error('risposta '+r.status+' — aggiorna anche server.js sul NAS e riavvia il container');
+      const files=await r.json();
+      return files.filter(f=>f.recordId && f.size>0 && !known.has(f.recordId));
+    }
+    // Modalità locale: chiavi "allegati_<idRecord>_<slot>". Sia l'id che lo slot possono contenere "_",
+    // quindi lo slot si riconosce dall'elenco degli slot noti (il più lungo per primo).
+    const slots=[...new Set(Object.values(ALLEGATI_SLOTS).flat().map(s=>s.slot))].sort((a,b)=>b.length-a.length);
+    const out=[];
+    Object.keys(localStorage).filter(k=>k.startsWith('allegati_')).forEach(k=>{
+      const rest=k.slice('allegati_'.length);
+      const slot=slots.find(s=>rest.endsWith('_'+s)); if(!slot) return;
+      const rid=rest.slice(0,rest.length-slot.length-1);
+      if(!rid||known.has(rid)) return;
+      let arr=[]; try{ arr=JSON.parse(localStorage.getItem(k)||'[]'); }catch(e){}
+      arr.forEach(it=>{ if(it&&it.data) out.push({filename:it.filename,recordId:rid,slot,originalName:it.originalName||it.filename,size:it.size||0,date:it.date,localKey:k}); });
+    });
+    return out;
+  },
+
+  // Assegna un PDF orfano al record/slot correnti. Ritorna true se l'assegnazione è stata fatta.
+  async _assignOrphan(f, cur){
+    const { recordId, slotDef } = cur;
+    const base=this.base();
+    if(base){
+      // slot a file singolo: il nuovo PDF sostituisce quello eventuale già presente
+      let previous=[];
+      if(slotDef.single){
+        try{ const r0=await fetch(`${base}/files/${recordId}/${slotDef.slot}`); previous=await r0.json(); }catch(e){}
+        if(previous.length && !confirm('In questa sezione c\'è già un PDF: verrà sostituito. Continuare?')) return false;
+      }
+      const r=await fetch(`${base}/files/move`,{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({filename:f.filename,newId:recordId,newSlot:slotDef.slot})});
+      if(!r.ok){ const d=await r.json().catch(()=>({})); throw new Error(d.error||('risposta '+r.status)); }
+      for(const p of previous){ try{ await fetch(`${base}/files/download/${encodeURIComponent(p.filename)}`,{method:'DELETE'}); }catch(e){} }
+      return true;
+    }
+    const dstKey=`allegati_${recordId}_${slotDef.slot}`;
+    let dst=JSON.parse(localStorage.getItem(dstKey)||'[]');
+    if(slotDef.single && dst.length && !confirm('In questa sezione c\'è già un PDF: verrà sostituito. Continuare?')) return false;
+    const src=JSON.parse(localStorage.getItem(f.localKey)||'[]');
+    const i=src.findIndex(x=>x.filename===f.filename);
+    if(i<0) throw new Error('file non trovato');
+    const [item]=src.splice(i,1);
+    if(slotDef.single) dst=[];
+    dst.unshift(item);
+    localStorage.setItem(dstKey,JSON.stringify(dst));          // prima scrive la destinazione...
+    if(src.length) localStorage.setItem(f.localKey,JSON.stringify(src)); else localStorage.removeItem(f.localKey); // ...poi svuota l'origine
+    return true;
+  },
+
+  // ── Assegna PDF orfano ──────────────────────────────────────────────────────
+  // Mostra i PDF che non appartengono a nessun record e permette di assegnarne uno al record e
+  // allo slot attualmente aperti, senza cercare il dipendente.
   async openOrphanPicker(){
     const cur = this._cur; if(!cur) return;
     const { table, recordId, slotDef } = cur;
-    const base = this.base(); if(!base){ toast('Funzione disponibile solo con NAS configurato','error'); return; }
+    const base = this.base();
     const el=(tag,css,text)=>{ const e=document.createElement(tag); if(css) e.style.cssText=css; if(text!==undefined) e.textContent=text; return e; };
     const body=document.getElementById('allegati-modal-body'), footer=document.getElementById('allegati-modal-footer');
     document.getElementById('allegati-modal-title').textContent='🔗 Assegna PDF orfano — '+slotDef.label;
-    body.innerHTML=''; body.appendChild(el('p','color:var(--text3)','Ricerca dei PDF orfani sul NAS…'));
+    body.innerHTML=''; body.appendChild(el('p','color:var(--text3)','Ricerca dei PDF orfani…'));
     footer.innerHTML='';
     const back=el('button',null,'← Indietro'); back.className='btn btn-primary'; back.onclick=()=>Allegati.openModal(table,recordId,slotDef);
     footer.appendChild(back);
 
-    let files;
-    try{
-      const r=await fetch(`${base}/files/list-all`,{cache:'no-store'});
-      if(!r.ok) throw new Error('risposta '+r.status+' — aggiorna anche server.js sul NAS e riavvia il container');
-      files=await r.json();
-    }catch(e){ body.innerHTML=''; body.appendChild(el('p','color:var(--danger)','Errore: '+e.message)); return; }
-
-    const known=new Set([String(recordId)]);
-    ['dipendenti','contratti','formazione','sorveglianza'].forEach(t=>Store.getRows(t).forEach(r=>{ if(r._id) known.add(String(r._id)); }));
-    const orphans=files.filter(f=>f.recordId && f.size>0 && !known.has(f.recordId))
-      .sort((a,b)=>new Date(b.date)-new Date(a.date));
+    let orphans;
+    try{ orphans=await this._collectOrphans(recordId); }
+    catch(e){ body.innerHTML=''; body.appendChild(el('p','color:var(--danger)','Errore: '+e.message)); return; }
+    orphans.sort((a,b)=>new Date(b.date)-new Date(a.date));
     const slotLabelOf=s=>{ for(const t of Object.keys(ALLEGATI_SLOTS)){ const x=(ALLEGATI_SLOTS[t]||[]).find(y=>y.slot===s); if(x) return x.label; } return s; };
 
     body.innerHTML='';
     body.appendChild(el('p','font-size:13px;margin-bottom:8px',
-      `${orphans.length} PDF orfani sul NAS. "Assegna qui" lo collega a questo record, nella sezione "${slotDef.label}".`));
+      `${orphans.length} PDF orfani ${base?'sul NAS':'in questo browser'}. "Assegna qui" lo collega a questo record, nella sezione "${slotDef.label}".`));
     const tools=el('div','display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px');
     const search=el('input','flex:1;min-width:180px;padding:6px;border:1px solid var(--border);border-radius:6px;font-size:13px');
     search.placeholder='Filtra per nome file…';
@@ -710,16 +763,7 @@ const Allegati = {
 
     const assign=async(f)=>{
       try{
-        // slot a file singolo: il nuovo PDF sostituisce quello eventuale già presente
-        let previous=[];
-        if(slotDef.single){
-          try{ const r0=await fetch(`${base}/files/${recordId}/${slotDef.slot}`); previous=await r0.json(); }catch(e){}
-          if(previous.length && !confirm('In questa sezione c\'è già un PDF: verrà sostituito. Continuare?')) return;
-        }
-        const r=await fetch(`${base}/files/move`,{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({filename:f.filename,newId:recordId,newSlot:slotDef.slot})});
-        if(!r.ok){ const d=await r.json().catch(()=>({})); throw new Error(d.error||('risposta '+r.status)); }
-        for(const p of previous){ try{ await fetch(`${base}/files/download/${encodeURIComponent(p.filename)}`,{method:'DELETE'}); }catch(e){} }
+        if(!(await Allegati._assignOrphan(f,cur))) return;
         toast('PDF assegnato ✓');
         Allegati.openModal(table,recordId,slotDef);
       }catch(e){ toast('Errore assegnazione: '+e.message,'error'); }
@@ -728,7 +772,7 @@ const Allegati = {
     const draw=()=>{
       listEl.innerHTML='';
       const q=search.value.trim().toLowerCase();
-      const rows=orphans.filter(f=>(chk.checked||f.slot===slotDef.slot) && (!q||f.originalName.toLowerCase().includes(q)));
+      const rows=orphans.filter(f=>(chk.checked||f.slot===slotDef.slot) && (!q||String(f.originalName).toLowerCase().includes(q)));
       if(!rows.length){
         listEl.appendChild(el('p','color:var(--text3);font-size:13px',
           chk.checked||q ? 'Nessun PDF orfano corrisponde.' : 'Nessun PDF orfano di questo tipo. Prova a spuntare "Mostra anche altri tipi di allegato".'));
@@ -738,10 +782,12 @@ const Allegati = {
         const isTemp=/^(new_|tmp_)/.test(f.recordId);
         const card=el('div','border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap');
         const info=el('div','flex:1;min-width:200px');
-        const a=el('a','font-size:13px',f.originalName); a.href=`${base}/files/preview/${encodeURIComponent(f.filename)}`; a.target='_blank'; a.rel='noopener';
+        const a=el('a','font-size:13px;cursor:pointer;text-decoration:underline',f.originalName); a.href='#';
+        a.onclick=ev=>{ ev.preventDefault(); Allegati.preview(f.filename,f.originalName); };
         info.appendChild(a);
+        const when=f.date?new Date(f.date).toLocaleString('it-IT'):'';
         info.appendChild(el('div','font-size:11px;color:var(--text3)',
-          `${slotLabelOf(f.slot)} · ${Math.round(f.size/1024)} KB · ${new Date(f.date).toLocaleString('it-IT')} · ${isTemp?'record senza ID':'record non più esistente'}`));
+          `${slotLabelOf(f.slot)} · ${Math.round((f.size||0)/1024)} KB · ${when} · ${isTemp?'record senza ID':'record non più esistente'}`));
         const btn=el('button',null,'Assegna qui'); btn.className='btn btn-primary'; btn.style.fontSize='12px'; btn.onclick=()=>assign(f);
         card.appendChild(info); card.appendChild(btn); listEl.appendChild(card);
       });
@@ -3774,7 +3820,6 @@ const App = {
 // nessun record esistente, e permette di riassegnarli a un record.
 App.openOrphanAttachments = async function(){
   const base = Store._nasBase();
-  if(!base){ toast('Funzione disponibile solo con NAS configurato','error'); return; }
   const el=(tag,css,text)=>{ const e=document.createElement(tag); if(css) e.style.cssText=css; if(text!==undefined) e.textContent=text; return e; };
   document.getElementById('modal-title').textContent='🔗 Allegati orfani';
   const body=document.getElementById('modal-body'), footer=document.getElementById('modal-footer');
@@ -3784,18 +3829,13 @@ App.openOrphanAttachments = async function(){
   footer.appendChild(bClose);
   document.getElementById('modal-overlay').classList.add('open');
 
-  let files;
-  try{
-    const r=await fetch(`${base}/files/list-all`,{cache:'no-store'});
-    if(!r.ok) throw new Error('risposta '+r.status+' — carica anche il nuovo server.js sul NAS e riavvia il container gestionale-api');
-    files=await r.json();
-  }catch(e){ body.innerHTML=''; body.appendChild(el('p','color:var(--danger)','Errore: '+e.message)); return; }
-
   const TABLES=['dipendenti','contratti','formazione','sorveglianza'];
-  const known=new Set();
-  TABLES.forEach(t=>Store.getRows(t).forEach(r=>{ if(r._id) known.add(String(r._id)); }));
-  const valid=files.filter(f=>f.recordId && f.size>0);
-  const orphans=valid.filter(f=>!known.has(f.recordId));
+  let orphans;
+  try{ orphans=await Allegati._collectOrphans(''); }
+  catch(e){ body.innerHTML=''; body.appendChild(el('p','color:var(--danger)','Errore: '+e.message)); return; }
+  App._orphanPrint={ orphans, base };
+  const bPrint=el('button',null,'🖨 Stampa elenco'); bPrint.className='btn btn-primary'; bPrint.onclick=()=>App.printOrphanAttachments();
+  footer.appendChild(bPrint);
   const groups={};
   orphans.forEach(f=>{ (groups[f.recordId]=groups[f.recordId]||[]).push(f); });
   const list=Object.entries(groups).map(([id,fs])=>({id,files:fs.sort((a,b)=>new Date(b.date)-new Date(a.date))}))
@@ -3803,8 +3843,13 @@ App.openOrphanAttachments = async function(){
   const tableOfSlot=slot=>TABLES.find(t=>(ALLEGATI_SLOTS[t]||[]).some(s=>s.slot===slot));
 
   body.innerHTML='';
-  body.appendChild(el('p','font-size:13px;margin-bottom:10px',
-    `${valid.length} PDF sul NAS · ${valid.length-orphans.length} collegati a un record · ${orphans.length} orfani (${list.length} gruppi)`));
+  const head=el('div','display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px');
+  head.appendChild(el('span','font-size:13px',
+    `${orphans.length} PDF orfani ${base?'sul NAS':'in questo browser'} (${list.length} gruppi)`));
+  const bPrintTop=el('button',null,'🖨 Stampa elenco'); bPrintTop.className='btn btn-ghost'; bPrintTop.style.fontSize='13px';
+  bPrintTop.onclick=()=>App.printOrphanAttachments();
+  head.appendChild(bPrintTop);
+  body.appendChild(head);
   if(!list.length){ body.appendChild(el('p','color:var(--text3)','Nessun allegato orfano: tutti i PDF sono collegati a un record.')); return; }
   body.appendChild(el('p','font-size:12px;color:var(--text3);margin-bottom:10px',
     'Scegli il record corretto per ogni gruppo e premi Assegna: il PDF comparirà nella scheda di quel record.'));
@@ -3818,7 +3863,7 @@ App.openOrphanAttachments = async function(){
       `${slotLabel} · ${table?TABLE_META[table].label:'tabella sconosciuta'} · ${isTemp?'caricato su un record senza ID':'record non più esistente'} · ${new Date(g.files[0].date).toLocaleDateString('it-IT')}`));
     g.files.forEach(f=>{
       const row=el('div','font-size:13px');
-      const a=el('a',null,f.originalName); a.href=`${base}/files/preview/${encodeURIComponent(f.filename)}`; a.target='_blank'; a.rel='noopener';
+      const a=el('a','cursor:pointer;text-decoration:underline',f.originalName); a.href='#'; a.onclick=ev=>{ ev.preventDefault(); Allegati.preview(f.filename,f.originalName); };
       row.appendChild(a); row.appendChild(el('span','color:var(--text3);font-size:11px',` (${Math.round(f.size/1024)} KB)`));
       card.appendChild(row);
     });
@@ -3836,8 +3881,12 @@ App.openOrphanAttachments = async function(){
         const rec=recs.find(x=>x.label===inp.value.trim());
         if(!rec){ toast('Scegli un record dall\'elenco','error'); return; }
         try{
-          const r=await fetch(`${base}/files/rename`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({oldId:g.id,newId:rec.id})});
-          if(!r.ok) throw new Error('risposta '+r.status);
+          if(base){
+            const r=await fetch(`${base}/files/rename`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({oldId:g.id,newId:rec.id})});
+            if(!r.ok) throw new Error('risposta '+r.status);
+          } else {
+            for(const f of g.files) await Allegati._assignOrphan(f,{recordId:rec.id,slotDef:{slot:f.slot,single:false}});
+          }
           toast('Allegato assegnato a '+rec.label+' ✓');
           App.openOrphanAttachments();
         }catch(e){ toast('Errore: '+e.message,'error'); }
@@ -3847,6 +3896,42 @@ App.openOrphanAttachments = async function(){
     body.appendChild(card);
   });
   if(list.length>150) body.appendChild(el('p','color:var(--text3);font-size:12px',`Mostrati i 150 gruppi più recenti su ${list.length}.`));
+};
+
+// Stampa l'elenco completo dei PDF orfani (non solo i 150 gruppi mostrati a video)
+App.printOrphanAttachments = function(){
+  const st=App._orphanPrint;
+  if(!st||!st.orphans.length){ toast('Nessun allegato orfano da stampare','error'); return; }
+  const slotLabelOf=s=>{ for(const t of Object.keys(ALLEGATI_SLOTS)){ const x=(ALLEGATI_SLOTS[t]||[]).find(y=>y.slot===s); if(x) return {label:x.label, table:(TABLE_META[t]||{}).label||t}; } return {label:s,table:''}; };
+  const list=[...st.orphans].sort((a,b)=>new Date(b.date)-new Date(a.date));
+  const now=new Date().toLocaleString('it-IT');
+  const rows=list.map((f,i)=>{
+    const sl=slotLabelOf(f.slot);
+    const isTemp=/^(new_|tmp_)/.test(f.recordId);
+    return `<tr><td>${i+1}</td><td>${esc(f.originalName)}</td><td>${esc(sl.label)}</td><td>${esc(sl.table)}</td>`+
+      `<td>${f.date?esc(new Date(f.date).toLocaleString('it-IT')):''}</td><td style="text-align:right">${Math.round((f.size||0)/1024)} KB</td>`+
+      `<td>${isTemp?'Record senza ID':'Record non più esistente'}</td></tr>`;
+  }).join('');
+  const html=`<!DOCTYPE html><html lang="it"><head><meta charset="UTF-8"/><title>Allegati orfani</title>
+  <style>
+    @page{size:A4 landscape;margin:12mm}
+    body{font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#111}
+    h1{font-size:16px;margin:0 0 4px}
+    .sub{color:#555;margin-bottom:10px}
+    table{width:100%;border-collapse:collapse}
+    th,td{border:1px solid #999;padding:4px 6px;text-align:left;vertical-align:top}
+    th{background:#e8edf5}
+    thead{display:table-header-group}
+    tr{page-break-inside:avoid}
+  </style></head><body>
+  <h1>Elenco allegati orfani</h1>
+  <div class="sub">Stampato il ${esc(now)} · ${list.length} PDF non collegati a nessun record · origine: ${st.base?'cartella allegati del NAS':'browser (modalità locale)'}</div>
+  <table><thead><tr><th>#</th><th>Nome file</th><th>Tipo allegato</th><th>Tabella</th><th>Caricato il</th><th>Dimensione</th><th>Stato</th></tr></thead><tbody>${rows}</tbody></table>
+  <script>window.onload=function(){window.print();window.onafterprint=function(){window.close();};};<\/script>
+  </body></html>`;
+  const w=window.open('','_blank');
+  if(!w){ toast('Il browser ha bloccato la finestra di stampa: consenti i popup per questo sito','error'); return; }
+  w.document.write(html); w.document.close();
 };
 
 // ─── BOOT ─────────────────────────────────────────────────────────────────────
@@ -3937,7 +4022,21 @@ window.addEventListener('keydown',e=>App.handleKey(e));
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 
 // ─── VERSIONE ────────────────────────────────────────────────────────────────
-const APP_VERSION = '2026-07-23-A';
+const APP_VERSION = '1.0';
+// Versione visibile anche nella schermata di login. Se la pagina HTML in cache è vecchia e non
+// contiene l'elemento, lo crea qui, così la scritta compare comunque.
+(function(){
+  let lv=document.getElementById('login-version');
+  if(!lv){
+    const wrap=document.querySelector('#login-screen .login-wrap');
+    if(wrap){
+      lv=document.createElement('div'); lv.id='login-version';
+      lv.style.cssText='text-align:center;font-size:12px;color:var(--text3);margin-top:16px';
+      wrap.appendChild(lv);
+    }
+  }
+  if(lv) lv.textContent='Versione '+APP_VERSION;
+})();
 
 
 // Campi disponibili per tabella con tipo e opzioni
