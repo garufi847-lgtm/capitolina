@@ -21,6 +21,99 @@ const Auth={
 };
 
 // ─── STORE ────────────────────────────────────────────────────────────────────
+// ─── STATO CONNESSIONE NAS (pallino verde/rosso) ──────────────────────────────
+// Verde = NAS raggiungibile e salvataggi arrivati. Rosso = NAS non raggiungibile oppure un
+// salvataggio non è arrivato: le modifiche restano su questo PC e vengono inviate (con
+// unione dei dati) appena la connessione torna. Grigio = nessun NAS (modalità locale).
+const NasStatus = {
+  state:'unknown',          // 'unknown' | 'ok' | 'down' | 'local'
+  _failed:new Set(),        // tabelle il cui ultimo salvataggio sul NAS non è riuscito
+  _el:null, _timer:null, _toastAt:0,
+
+  init(){
+    this._build();
+    if(!Store._nasBase()){ this.state='local'; this.render(); return; }
+    this.render();
+    this.ping();
+    this._timer=setInterval(()=>this.ping(),5000);
+    window.addEventListener('online',()=>this.ping());
+    window.addEventListener('offline',()=>this.set('down'));
+    // Avvisa se si chiude la pagina con modifiche non ancora arrivate sul NAS
+    window.addEventListener('beforeunload',e=>{ if(Store._dirty.size && this._failed.size){ e.preventDefault(); e.returnValue=''; } });
+  },
+
+  _build(){
+    if(this._el) return;
+    const topbar=document.getElementById('topbar'); if(!topbar) return;
+    if(!document.getElementById('nas-status-style')){
+      const st=document.createElement('style'); st.id='nas-status-style';
+      st.textContent='@keyframes nasPulse{0%,100%{opacity:1}50%{opacity:.35}}'+
+        '#nas-status{display:inline-flex;align-items:center;gap:7px;padding:3px 11px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid;white-space:nowrap;user-select:none;flex-shrink:0}'+
+        '#nas-status .nas-dot{width:11px;height:11px;border-radius:50%;display:inline-block}'+
+        '#nas-status.nas-down .nas-dot{animation:nasPulse 1s infinite}';
+      document.head.appendChild(st);
+    }
+    const el=document.createElement('span'); el.id='nas-status';
+    el.innerHTML='<span class="nas-dot"></span><span class="nas-text"></span>';
+    el.onclick=()=>{ this.ping(); if(typeof App!=='undefined' && App._poll) App._poll(); };
+    const anchor=document.getElementById('app-version-badge')||document.getElementById('topbar-title');
+    if(anchor) anchor.insertAdjacentElement('afterend',el); else topbar.appendChild(el);
+    this._el=el;
+  },
+
+  render(){
+    const el=this._el; if(!el) return;
+    const dirty=Store._dirty.size;
+    let dot,bg,fg,bd,text,title,cls='';
+    if(this.state==='local'){
+      dot='#9ca3af'; bg='#f3f4f6'; fg='#4b5563'; bd='#d1d5db';
+      text='Modalità locale'; title='Nessun NAS configurato: i dati sono salvati solo in questo browser.';
+    } else if(this.state==='unknown'){
+      dot='#9ca3af'; bg='#f3f4f6'; fg='#4b5563'; bd='#d1d5db';
+      text='Verifica NAS…'; title='Controllo della connessione al NAS in corso.';
+    } else if(this.state==='down' || this._failed.size){
+      dot='#dc2626'; bg='#fee2e2'; fg='#991b1b'; bd='#fca5a5'; cls='nas-down';
+      if(this.state==='down'){
+        text=this._failed.size ? 'NAS non raggiungibile · modifiche non sincronizzate' : 'NAS non raggiungibile';
+        title='Il NAS non risponde. Quello che inserisci viene salvato solo su questo PC e sarà inviato al NAS appena la connessione torna. Non chiudere la pagina. Clicca per ricontrollare.';
+      } else {
+        text='Salvataggio sul NAS non riuscito';
+        title='Il NAS risponde ma un salvataggio non è andato a buon fine. Le modifiche sono su questo PC e si riprova in automatico. Clicca per ricontrollare.';
+      }
+    } else {
+      dot='#16a34a'; bg='#dcfce7'; fg='#166534'; bd='#86efac';
+      text='NAS connesso'; title='Connesso al NAS: i dati vengono salvati anche sul NAS. Clicca per ricontrollare.';
+    }
+    el.className=cls; el.title=title;
+    el.style.background=bg; el.style.color=fg; el.style.borderColor=bd;
+    el.querySelector('.nas-dot').style.background=dot;
+    el.querySelector('.nas-text').textContent=text;
+  },
+
+  set(s){
+    const prev=this.state; this.state=s; this.render();
+    if(s==='ok' && prev==='down'){
+      toast('✅ NAS di nuovo raggiungibile: sincronizzo le modifiche');
+      if(typeof App!=='undefined' && App._poll) App._poll();
+    }
+    if(s==='down' && prev!=='down') this._warn('⚠️ NAS non raggiungibile: quello che inserisci resta su questo PC e viene inviato appena la connessione torna.');
+  },
+
+  _warn(msg){ if(Date.now()-this._toastAt>60000){ this._toastAt=Date.now(); toast(msg,'error'); } },
+
+  async ping(){
+    const base=Store._nasBase(); if(!base) return;
+    const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),4000);
+    try{
+      const r=await fetch(base+'/health',{cache:'no-store',signal:ctl.signal});
+      clearTimeout(to); this.set(r.ok?'ok':'down');
+    }catch(e){ clearTimeout(to); this.set('down'); }
+  },
+
+  saveOk(t){ this._failed.delete(t); if(!this._failed.size && this.state==='down') this.state='ok'; this.render(); },
+  saveFailed(t){ this._failed.add(t); this.state='down'; this.render(); this._warn('⚠️ Salvataggio sul NAS non riuscito: le modifiche sono su questo PC e verranno inviate appena la connessione torna.'); },
+};
+
 const Store = {
   data:{},
   _nasBase(){ return typeof NAS_API !== 'undefined' ? NAS_API.replace('/api','') : ''; },
@@ -30,10 +123,11 @@ const Store = {
   async load(){
     const base = this._nasBase();
     for(const t of ['dipendenti','contratti','formazione','sorveglianza','aziende']){
-      let loadedFromNas = false;
+      let loadedFromNas = false, unreachable = false;
       if(base){
         try{
           const r = await fetch(`${base}/api/${t}`);
+          if(!r.ok) unreachable = true;
           if(r.ok){
             const remote = await r.json();
             // Solo se il NAS ha REALMENTE dati validi con colonne popolate.
@@ -54,9 +148,10 @@ const Store = {
               this.data[t] = remote;
               localStorage.setItem('gest_data_'+t, JSON.stringify(remote)); // cache locale di backup
               loadedFromNas = true;
+              this._takeSnap(t);   // stato noto al NAS: serve a capire cosa si modifica offline
             }
           }
-        }catch(e){ console.warn('Store.load: NAS non raggiungibile per', t, e.message); }
+        }catch(e){ unreachable = true; console.warn('Store.load: NAS non raggiungibile per', t, e.message); }
       }
       if(!loadedFromNas){
         const local = localStorage.getItem('gest_data_'+t);
@@ -72,8 +167,10 @@ const Store = {
           }catch{ this.data[t]=JSON.parse(JSON.stringify(EMBEDDED_DATA[t])); }
         }
         else{ this.data[t]=JSON.parse(JSON.stringify(EMBEDDED_DATA[t])); }
-        // Se il NAS è configurato ma non aveva ancora dati validi per questa tabella, inizializzalo ora
-        if(base) this.save(t);
+        // Se il NAS ha risposto ma non aveva ancora dati validi per questa tabella, inizializzalo ora.
+        // Se invece il NAS NON è raggiungibile non si invia nulla: i dati locali potrebbero essere vecchi.
+        if(base && !unreachable) this.save(t);
+        else if(base){ this._takeSnap(t); NasStatus.set('down'); }
       }
     }
     // Riallineamento retroattivo: propaga Data fine rapporto e Data Assunzione
@@ -158,16 +255,83 @@ const Store = {
   },
 
   // Salva: sempre in localStorage (cache/fallback) e, se il NAS è configurato, anche lì (sorgente condivisa)
+  // ── Salvataggio verificato sul NAS ───────────────────────────────────────────
+  // _dirty:      tabelle con un invio al NAS in corso o fallito
+  // _needsMerge: tabelle il cui ultimo invio è FALLITO: prima di reinviarle si uniscono ai dati
+  //              presenti sul NAS, così non si cancellano le modifiche fatte da altri PC nel frattempo
+  // _snap:       copia (id riga → JSON) dell'ultimo stato noto al NAS, per capire cosa è cambiato qui
+  _dirty:new Set(), _needsMerge:new Set(), _ver:{}, _snap:{},
+
+  _snapOf(t){ const m=new Map(); (this.data[t]?.rows||[]).forEach(r=>{ if(r && r._id) m.set(r._id, JSON.stringify(r)); }); return m; },
+  _takeSnap(t){ this._snap[t]=this._snapOf(t); },
+
   save(t){
     localStorage.setItem('gest_data_'+t, JSON.stringify(this.data[t]));
-    const base = this._nasBase();
-    if(base){
-      fetch(`${base}/api/${t}`, {
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body: JSON.stringify(this.data[t])
-      }).catch(e => console.warn('Store.save: sync NAS fallita per', t, e.message));
+    if(this._nasBase()) this._push(t);
+  },
+
+  async _push(t){
+    if(this._needsMerge.has(t)) return this._reconcile(t);   // prima unisce, poi invia
+    return this._post(t);
+  },
+
+  async _post(t){
+    const base=this._nasBase(); if(!base) return false;
+    const ver=(this._ver[t]=(this._ver[t]||0)+1);
+    const snap=this._snapOf(t);
+    const body=JSON.stringify(this.data[t]);
+    this._dirty.add(t);
+    try{
+      const r=await fetch(`${base}/api/${t}`,{method:'POST',headers:{'Content-Type':'application/json'},body});
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      if(this._ver[t]===ver){ this._dirty.delete(t); this._snap[t]=snap; }
+      NasStatus.saveOk(t);
+      return true;
+    }catch(e){
+      console.warn('Store.save: sync NAS fallita per', t, e.message);
+      this._needsMerge.add(t);
+      NasStatus.saveFailed(t);
+      return false;
     }
+  },
+
+  // Unisce i dati locali (con modifiche non inviate) a quelli attuali del NAS e li reinvia.
+  // Regole: riga cambiata qui → vince la versione locale; riga non toccata qui → vince il NAS;
+  // riga nuova qui → viene aggiunta; riga nuova di un altro PC → resta; riga cancellata qui → resta
+  // cancellata; riga cancellata altrove e non toccata qui → viene tolta.
+  async _reconcile(t){
+    const base=this._nasBase(); if(!base) return false;
+    let remote;
+    try{
+      const r=await fetch(`${base}/api/${t}`,{cache:'no-store'});
+      if(!r.ok) return false;
+      remote=await r.json();
+    }catch(e){ return false; }
+    const local=this.data[t]; if(!local) return false;
+    const snap=this._snap[t];
+    const remoteRows=Array.isArray(remote?.rows)?remote.rows:[];
+    const remoteById=new Map(); remoteRows.forEach(x=>{ if(x && x._id) remoteById.set(x._id,x); });
+    const localById=new Map(); (local.rows||[]).forEach(x=>{ if(x && x._id) localById.set(x._id,x); });
+    const changedHere=lr=>!snap || snap.get(lr._id)!==JSON.stringify(lr);
+    const merged=[];
+    remoteRows.forEach(rr=>{
+      if(!rr || !rr._id){ merged.push(rr); return; }
+      const lr=localById.get(rr._id);
+      if(lr) merged.push(changedHere(lr)?lr:rr);
+      else if(snap && snap.has(rr._id)) { /* cancellata qui: resta cancellata */ }
+      else merged.push(rr);
+    });
+    (local.rows||[]).forEach(lr=>{
+      if(!lr || !lr._id || remoteById.has(lr._id)) return;
+      if(snap && snap.has(lr._id) && !changedHere(lr)) return;   // cancellata da un altro PC
+      merged.push(lr);
+    });
+    const cols=[...(Array.isArray(remote?.columns)?remote.columns:[])];
+    (local.columns||[]).forEach(c=>{ if(!cols.includes(c)) cols.push(c); });
+    this.data[t]={columns:cols.length?cols:local.columns, rows:merged};
+    localStorage.setItem('gest_data_'+t, JSON.stringify(this.data[t]));
+    this._needsMerge.delete(t);
+    return this._post(t);
   },
   getRows(t){ return this.data[t]?.rows||[]; },
   getCols(t){ return this.data[t]?.columns||[]; },
@@ -433,6 +597,7 @@ const ALLEGATI_SLOTS = {
     { label: '📋 UNILAV Proroghe',      slot: 'unilav_pro',   single: false },
     { label: '📋 UNILAV Trasformazioni',slot: 'unilav_tra',   single: false },
     { label: '📋 UNILAV Cessazioni',    slot: 'unilav_ces',   single: false },
+    { label: '📋 UNILAV Annullati',     slot: 'unilav_ann',   single: false },
   ],
   formazione: [
     { label: '📎 Allegati Formazione',            slot: 'formazione',    single: false },
@@ -1433,7 +1598,11 @@ function buildField(col, val){
   if(def.type==='select'){
     const opts=OPT[def.opts]||[];
     let html='<select id="'+fid(col)+'"><option value="">-- seleziona --</option>';
-    for(const o of opts) html+='<option value="'+esc(o)+'"'+(o.trim()===val.trim()?' selected':'')+'>'+esc(o)+'</option>';
+    let found=false;
+    for(const o of opts){ const sel=o.trim()===val.trim(); if(sel) found=true; html+='<option value="'+esc(o)+'"'+(sel?' selected':'')+'>'+esc(o)+'</option>'; }
+    // Valore già salvato nel record ma non più presente nell'elenco: lo si mantiene, altrimenti
+    // aprendo e salvando il record andrebbe perso.
+    if(val && val.trim() && !found) html+='<option value="'+esc(val)+'" selected>'+esc(val)+' (non più in elenco)</option>';
     html+='</select>';
     return html;
   }
@@ -2066,7 +2235,9 @@ const App = {
         const wide=def?.type==='radio'||def?.type==='textarea'||c.toLowerCase().includes('note')||c.toLowerCase().includes('indirizzo');
         const isRequired = (REQUIRED_FIELDS[t]||[]).includes(c);
         const reqMark = isRequired ? ' <span style="color:var(--danger);font-weight:700" title="Campo obbligatorio">*</span>' : '';
-        html+=`<div class="form-group ${wide?'full':''}"><label class="field-label">${esc(fieldLabel(t,c))}${reqMark}</label>${buildField(c,row?row[c]:'')}</div>`;
+        const addCourse = (t==='formazione' && c==='Tipologia Corso' && Auth.isAdmin())
+          ? ' <a href="#" onclick="App.quickAddCourse(event);return false;" style="font-weight:600;font-size:11px;margin-left:8px;text-transform:none;letter-spacing:0">＋ nuovo corso</a>' : '';
+        html+=`<div class="form-group ${wide?'full':''}"><label class="field-label">${esc(fieldLabel(t,c))}${reqMark}${addCourse}</label>${buildField(c,row?row[c]:'')}</div>`;
       }
       html+='</div></div>';
     }
@@ -3815,6 +3986,148 @@ const App = {
 };
 
 
+// ─── ELENCO TIPOLOGIE DI CORSO (modificabile dall'admin) ──────────────────────
+// Le voci del menu "Tipologia Corso" = voci predefinite del programma − voci rimosse + voci aggiunte.
+// Non si rinominano le voci: i record salvati conservano il testo originale. Lo stato è salvato sul
+// NAS (chiave optlist_tipologiacorso) e arriva a tutti i PC con la sincronizzazione automatica.
+const CustomLists = {
+  LOCAL:'gest_optlist_tipologiacorso', DIRTY:'gest_optlist_tipologiacorso_dirty', NAS:'optlist_tipologiacorso',
+  _defaults:null, state:{added:[],removed:[]},
+  _norm(s){ return String(s||'').trim().toLowerCase(); },
+  _isDirty(){ return localStorage.getItem(this.DIRTY)==='1'; },
+  _setDirty(v){ if(v) localStorage.setItem(this.DIRTY,'1'); else localStorage.removeItem(this.DIRTY); },
+  init(){
+    this._defaults=[...OPT.tipologiaCorso];
+    try{
+      const l=JSON.parse(localStorage.getItem(this.LOCAL)||'null');
+      if(l && Array.isArray(l.added) && Array.isArray(l.removed)) this.state={added:l.added,removed:l.removed};
+    }catch(e){}
+    this.apply();
+  },
+  apply(){
+    const rem=new Set(this.state.removed.map(x=>this._norm(x)));
+    const list=this._defaults.filter(x=>!rem.has(this._norm(x)));
+    this.state.added.forEach(a=>{ if(!list.some(x=>this._norm(x)===this._norm(a))) list.push(a); });
+    OPT.tipologiaCorso.length=0; list.forEach(x=>OPT.tipologiaCorso.push(x));
+  },
+  _persistLocal(){ localStorage.setItem(this.LOCAL, JSON.stringify(this.state)); },
+  async _fetchRemote(){
+    const base=Store._nasBase(); if(!base) return null;
+    try{
+      const r=await fetch(`${base}/api/${this.NAS}`,{cache:'no-store'}); if(!r.ok) return null;
+      const d=await r.json();
+      return (Array.isArray(d?.added)&&Array.isArray(d?.removed)) ? {added:d.added,removed:d.removed} : null;
+    }catch(e){ return null; }
+  },
+  async _push(){
+    const base=Store._nasBase(); if(!base) return true;
+    try{
+      const r=await fetch(`${base}/api/${this.NAS}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.state)});
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      this._setDirty(false); return true;
+    }catch(e){ this._setDirty(true); return false; }
+  },
+  // All'avvio: se c'è una modifica non ancora inviata la si invia, altrimenti si scarica quella del NAS
+  async load(){
+    if(!Store._nasBase()) return;
+    if(this._isDirty()){ await this._push(); return; }
+    const d=await this._fetchRemote();
+    if(d){ this.state=d; this._persistLocal(); this.apply(); }
+  },
+  // Chiamata dalla sincronizzazione automatica: ritorna true se l'elenco è cambiato
+  async sync(){
+    if(!Store._nasBase()) return false;
+    if(this._isDirty()){ await this._push(); return false; }
+    const d=await this._fetchRemote(); if(!d) return false;
+    if(JSON.stringify(d)===JSON.stringify(this.state)) return false;
+    this.state=d; this._persistLocal(); this.apply(); return true;
+  },
+  async _commit(){
+    this._persistLocal(); this.apply();
+    const ok=await this._push();
+    if(!ok) toast('⚠️ Elenco corsi salvato solo su questo PC: verrà inviato al NAS appena la connessione torna','error');
+    return ok;
+  },
+  list(){ return [...OPT.tipologiaCorso]; },
+  isDefault(name){ return this._defaults.some(x=>this._norm(x)===this._norm(name)); },
+  usage(name){ const n=this._norm(name); return Store.getRows('formazione').filter(r=>this._norm(r['Tipologia Corso'])===n).length; },
+  async add(name){
+    name=String(name||'').replace(/\s+/g,' ').trim();
+    if(!name) return {ok:false,msg:'Scrivi il nome del corso'};
+    if(name.length>80) return {ok:false,msg:'Nome troppo lungo (massimo 80 caratteri)'};
+    const n=this._norm(name);
+    if(this.list().some(x=>this._norm(x)===n)) return {ok:false,msg:'Questo corso esiste già'};
+    this.state.removed=this.state.removed.filter(x=>this._norm(x)!==n);   // se era stato rimosso, torna disponibile
+    if(!this.isDefault(name)) this.state.added.push(name);
+    await this._commit();
+    return {ok:true,name:(this.list().find(x=>this._norm(x)===n)||name)};
+  },
+  async remove(name){
+    const n=this._norm(name);
+    this.state.added=this.state.added.filter(x=>this._norm(x)!==n);
+    if(this.isDefault(name) && !this.state.removed.some(x=>this._norm(x)===n)) this.state.removed.push(name);
+    await this._commit();
+  },
+  async restore(){ this.state={added:[],removed:[]}; await this._commit(); },
+};
+
+App.openCourseManager = function(){
+  if(!Auth.isAdmin()){ toast('Funzione riservata agli amministratori','error'); return; }
+  const el=(tag,css,text)=>{ const e=document.createElement(tag); if(css) e.style.cssText=css; if(text!==undefined) e.textContent=text; return e; };
+  const body=document.getElementById('modal-body'), footer=document.getElementById('modal-footer');
+  document.getElementById('modal-title').textContent='📚 Tipologie di corso';
+  const render=()=>{
+    body.innerHTML='';
+    body.appendChild(el('p','font-size:13px;color:var(--text3);margin-bottom:10px',
+      'Sono le voci del menu "Tipologia Corso" (Formazione, Ricerca Avanzata, Ricerche Rapide). Le modifiche valgono per tutti i PC.'));
+    const row=el('div','display:flex;gap:8px;margin-bottom:12px');
+    const inp=el('input','flex:1;padding:8px;border:1px solid var(--border);border-radius:6px;font-size:13px');
+    inp.placeholder='Nome del nuovo corso (es. Corso gru)'; inp.maxLength=80;
+    const bAdd=el('button',null,'＋ Aggiungi'); bAdd.className='btn btn-primary';
+    const doAdd=async()=>{
+      const r=await CustomLists.add(inp.value);
+      if(!r.ok){ toast(r.msg,'error'); return; }
+      toast('Corso aggiunto: '+r.name+' ✓'); render();
+    };
+    bAdd.onclick=doAdd; inp.onkeydown=e=>{ if(e.key==='Enter'){ e.preventDefault(); doAdd(); } };
+    row.appendChild(inp); row.appendChild(bAdd); body.appendChild(row);
+    CustomLists.list().forEach(name=>{
+      const n=CustomLists.usage(name);
+      const line=el('div','display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px');
+      line.appendChild(el('span','flex:1;font-size:13px',name));
+      line.appendChild(el('span','font-size:11px;color:var(--text3)',n?(n+' record'):'non usato'));
+      const bDel=el('button','background:none;border:none;cursor:pointer;color:var(--danger);font-size:16px','✕'); bDel.title='Togli dal menu';
+      bDel.onclick=async()=>{
+        const msg=n?`"${name}" è usato in ${n} record. Verrà tolto dal menu ma i record conservano il valore. Continuare?`:`Togliere "${name}" dal menu?`;
+        if(!confirm(msg)) return;
+        await CustomLists.remove(name); render();
+      };
+      line.appendChild(bDel); body.appendChild(line);
+    });
+  };
+  render();
+  footer.innerHTML='';
+  const bReset=el('button',null,'↺ Ripristina elenco originale'); bReset.className='btn btn-ghost';
+  bReset.onclick=async()=>{ if(!confirm('Ripristinare l\'elenco originale dei corsi? Le voci aggiunte verranno tolte dal menu.')) return; await CustomLists.restore(); render(); };
+  const bClose=el('button',null,'Chiudi'); bClose.className='btn btn-primary'; bClose.onclick=()=>App.closeModal();
+  footer.appendChild(bReset); footer.appendChild(bClose);
+  document.getElementById('modal-overlay').classList.add('open');
+};
+
+// Aggiunta rapida dal form (senza chiuderlo): il corso nuovo viene subito selezionato
+App.quickAddCourse = async function(ev){
+  if(ev){ ev.preventDefault(); ev.stopPropagation(); }
+  if(!Auth.isAdmin()) return;
+  const name=prompt('Nome del nuovo corso:'); if(name===null) return;
+  const r=await CustomLists.add(name);
+  if(!r.ok){ toast(r.msg,'error'); return; }
+  const sel=document.getElementById(fid('Tipologia Corso'));
+  if(sel){
+    sel.innerHTML='<option value="">-- seleziona --</option>'+OPT.tipologiaCorso.map(o=>'<option value="'+esc(o)+'"'+(o===r.name?' selected':'')+'>'+esc(o)+'</option>').join('');
+  }
+  toast('Corso aggiunto e selezionato: '+r.name+' ✓');
+};
+
 // ─── ALLEGATI ORFANI ──────────────────────────────────────────────────────────
 // Elenca i PDF presenti nella cartella allegati del NAS il cui id record non corrisponde a
 // nessun record esistente, e permette di riassegnarli a un record.
@@ -3938,11 +4251,14 @@ App.printOrphanAttachments = function(){
 window.addEventListener('keydown',e=>App.handleKey(e));
 ['login-user','login-pass'].forEach(id=>document.getElementById(id)?.addEventListener('keydown',e=>{if(e.key==='Enter')App.login();}));
 (async()=>{
+  CustomLists.init();
+  NasStatus.init();
   try{ await Store.load(); }catch(e){ console.error('Store error:',e); }
   try{ await Promise.all(['dipendenti','contratti','formazione','sorveglianza','aziende'].map(t=>CustomLayout.load(t))); }catch(e){ console.warn('CustomLayout boot load error:',e); }
   try{ await Promise.all(['dipendenti','contratti','formazione','sorveglianza','aziende'].map(t=>CustomCols.load(t))); }catch(e){ console.warn('CustomCols boot load error:',e); }
   // Carica le colonne personalizzate di tutte le ricerche rapide (qs_*) da localStorage + NAS
   try{ await CustomCols.loadAllQs(); }catch(e){ console.warn('CustomCols QS load error:',e); }
+  try{ await CustomLists.load(); }catch(e){ console.warn('CustomLists load error:',e); }
   try{ await Promise.all(['dipendenti','contratti','formazione','sorveglianza','dashboard'].map(t=>CustomLabels.load(t))); }catch(e){ console.warn('CustomLabels boot load error:',e); }
   try{ await Promise.all(['dipendenti','contratti','formazione','sorveglianza'].map(t=>CustomQuickSearches.load(t))); }catch(e){ console.warn('CustomQuickSearches boot load error:',e); }
   document.getElementById('loading').classList.add('hidden');
@@ -3963,6 +4279,9 @@ window.addEventListener('keydown',e=>App.handleKey(e));
 
     let changed = false;
     for(const t of TABLES){
+      // Tabella con modifiche non inviate: non si sovrascrive mai, si unisce e si reinvia
+      if(Store._needsMerge.has(t)){ if(await Store._reconcile(t)) changed = true; continue; }
+      if(Store._dirty.has(t)) continue;   // invio in corso
       try{
         const r = await fetch(`${base}/api/${t}`, { cache:'no-store' });
         if(!r.ok) continue;
@@ -3975,6 +4294,7 @@ window.addEventListener('keydown',e=>App.handleKey(e));
         const localLastId  = local?.rows?.[localCount-1]?._id ?? '';
         if(remoteCount !== localCount || remoteLastId !== localLastId){
           Store.data[t] = remote;
+          Store._takeSnap(t);
           localStorage.setItem('gest_data_'+t, JSON.stringify(remote));
           changed = true;
         }
@@ -4004,6 +4324,9 @@ window.addEventListener('keydown',e=>App.handleKey(e));
       }
     }catch(e){}
 
+    // Elenco delle tipologie di corso (condiviso tra tutti i PC)
+    try{ if(await CustomLists.sync()) changed = true; }catch(e){}
+
     if(changed && Auth.current()){
       const currentView = App.currentView;
       if(currentView && TABLE_META[currentView]) App.renderTable(currentView);
@@ -4017,12 +4340,13 @@ window.addEventListener('keydown',e=>App.handleKey(e));
     }
   }
 
+  App._poll = pollForUpdates;
   setInterval(pollForUpdates, POLL_INTERVAL_MS);
 })();
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 
 // ─── VERSIONE ────────────────────────────────────────────────────────────────
-const APP_VERSION = '1.0';
+const APP_VERSION = '1.3';
 // Versione visibile anche nella schermata di login. Se la pagina HTML in cache è vecchia e non
 // contiene l'elemento, lo crea qui, così la scritta compare comunque.
 (function(){
@@ -4732,6 +5056,7 @@ App.renderTable = function(t){
         ${Auth.can('import')?`<button class="btn btn-ghost" style="font-size:13px" onclick="App.importXLSX('${t}')">↑ Importa</button>`:''}
         ${Auth.can('print')?`<button class="btn btn-ghost" style="font-size:13px" onclick="App.printTable('${t}')">🖨 Stampa</button>`:''}
         ${Auth.can('clear_table')?`<button class="btn btn-ghost" style="font-size:13px;color:var(--danger);border-color:#fca5a5" onclick="App.clearTable('${t}')">🗑 Svuota</button>`:''}
+        ${Auth.isAdmin()&&t==='formazione'?`<button class="btn btn-ghost" style="font-size:13px" onclick="event.stopPropagation();App.openCourseManager()" title="Aggiungi o rimuovi voci dal menu Tipologia Corso">📚 Corsi</button>`:''}
         ${Auth.isAdmin()&&TABLE_META[t]?`<button class="btn btn-ghost" style="font-size:13px" onclick="event.stopPropagation();App.openColsEditor('${t}')" title="Scegli quali colonne mostrare nell'elenco">⚙ Colonne</button>`:''}
         ${Auth.isAdmin()?`<button class="btn btn-ghost" style="font-size:13px" onclick="App.openLayoutEditor('${t}')" title="Personalizza l'ordine e la posizione dei campi (solo admin)">🧩 Personalizza Layout</button>`:''}
       </div>
